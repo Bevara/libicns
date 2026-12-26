@@ -1,15 +1,15 @@
 {
     "name": "libicns",
-    "version": "1.0.3",
-    "description": "Apple icon (ICNS) decoder",
+    "version": "1.1.0",
+    "description": "Apple icon (ICNS) reader",
     "filters": [
         "icnsdec"
     ],
-    "help": "This filter decodes the largest 32-bit icon of an Apple ICNS file using libicns.",
+    "help": "This filter takes the largest icon of an Apple ICNS file. The run-length coded ones are decoded here; a PNG or JPEG 2000 icon comes out as a file, for libpng or openjpeg.",
     "support": [
         "image"
     ],
-    "sources": "https://bevara.ddns.net/sources/libicns.accessor",
+    "sources": "https://codeload.github.com/Bevara/libicns/zip/refs/heads/main",
     "filter_source": {
         "icnsdec": "dec_icns.c"
     },

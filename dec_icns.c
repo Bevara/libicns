@@ -1,12 +1,12 @@
 /*
  *			GPAC - Multimedia Framework C SDK
  *
- *  This file is part of GPAC / ICNS (Apple icon image) decoder filter, based
- *  on libicns (https://sourceforge.net/projects/icns/).
+ *  This file is part of GPAC / Apple icon (ICNS) filter.
  *
- *  An .icns file is a container holding the same icon at several sizes and
- *  depths; the largest 32-bit variant available is decoded, with its mask
- *  applied, and output as RGBA.
+ *  An .icns file holds the same icon at several sizes. The largest one is taken.
+ *  If it is a PNG or a JPEG 2000 file, that file comes out as it is, for the
+ *  filter that decodes it (libpng, openjpeg); the older run-length coded ones
+ *  are decoded here, see icns.h.
  */
 
 #include <gpac/filters.h>
@@ -14,38 +14,17 @@
 #include <string.h>
 #include <stdlib.h>
 
-#include <icns.h>
+#include "icns.h"
 
 typedef struct
 {
 	GF_FilterPid *ipid, *opid;
-	Bool is_playing;
-} GF_ICNSDecCtx;
-
-/* Every 32-bit icon type, largest physical size first (the _2X entries are the
- * retina variants, twice their nominal size): the first one present in the file
- * wins. Both spellings of the 128x128 type are here on purpose - the modern
- * ARGB one and ICNS_128X128_32BIT_DATA, which is the classic "it32" element
- * that older .icns files carry. */
-static const icns_type_t icns_preferred_types[] = {
-	ICNS_1024x1024_32BIT_ARGB_DATA,
-	ICNS_512x512_2X_32BIT_ARGB_DATA,
-	ICNS_512x512_32BIT_ARGB_DATA,
-	ICNS_256x256_2X_32BIT_ARGB_DATA,
-	ICNS_256x256_32BIT_ARGB_DATA,
-	ICNS_128x128_2X_32BIT_ARGB_DATA,
-	ICNS_128x128_32BIT_ARGB_DATA,
-	ICNS_128X128_32BIT_DATA,
-	ICNS_64x64_32BIT_ARGB_DATA,
-	ICNS_48x48_32BIT_DATA,
-	ICNS_32x32_2X_32BIT_ARGB_DATA,
-	ICNS_32x32_32BIT_DATA,
-	ICNS_16x16_2X_32BIT_ARGB_DATA,
-	ICNS_16x16_32BIT_DATA};
+	Bool is_playing, done;
+} GF_IcnsDecCtx;
 
 static GF_Err icnsdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove)
 {
-	GF_ICNSDecCtx *ctx = (GF_ICNSDecCtx *)gf_filter_get_udta(filter);
+	GF_IcnsDecCtx *ctx = (GF_IcnsDecCtx *)gf_filter_get_udta(filter);
 
 	if (is_remove)
 	{
@@ -63,19 +42,13 @@ static GF_Err icnsdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 	ctx->ipid = pid;
 	gf_filter_pid_set_framing_mode(pid, GF_TRUE);
 
-	if (!ctx->opid)
-		ctx->opid = gf_filter_pid_new(filter);
-
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_VISUAL));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(GF_CODECID_RAW));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(GF_PIXEL_RGB));
-
+	/* the output is declared once the file is read: a picture, or a file */
 	return GF_OK;
 }
 
 static Bool icnsdec_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 {
-	GF_ICNSDecCtx *ctx = (GF_ICNSDecCtx *)gf_filter_get_udta(filter);
+	GF_IcnsDecCtx *ctx = (GF_IcnsDecCtx *)gf_filter_get_udta(filter);
 	switch (evt->base.type)
 	{
 	case GF_FEVT_PLAY:
@@ -89,80 +62,102 @@ static Bool icnsdec_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 	}
 }
 
+/* Without an output pid yet, the session would wait for one. */
+static GF_Err fails(GF_Filter *filter, GF_IcnsDecCtx *ctx, GF_Err e)
+{
+	ctx->done = GF_TRUE;
+	gf_filter_setup_failure(filter, e);
+	return e;
+}
+
+static GF_Err hand_over(GF_Filter *filter, GF_IcnsDecCtx *ctx, GF_FilterPacket *pck, const u8 *data, const IcnsPicture *pic)
+{
+	GF_FilterPacket *dst;
+	Bool png = pic->kind == ICNS_PNG;
+	ctx->opid = gf_filter_pid_new(filter);
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_FILE));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_FILE_EXT, &PROP_STRING(png ? "png" : "jp2"));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_MIME, &PROP_STRING(png ? "image/png" : "image/jp2"));
+	dst = gf_filter_pck_new_ref(ctx->opid, (u32)(pic->file - data), (u32)pic->file_size, pck);
+	if (!dst)
+		return GF_OUT_OF_MEM;
+	gf_filter_pck_set_framing(dst, GF_TRUE, GF_TRUE);
+	gf_filter_pck_set_sap(dst, GF_FILTER_SAP_1);
+	return gf_filter_pck_send(dst);
+}
+
 static GF_Err icnsdec_process(GF_Filter *filter)
 {
 	GF_FilterPacket *pck, *dst_pck;
-	u8 *data, *output;
-	u32 size, out_size, i;
-	int found = 0;
-	icns_family_t *family = NULL;
-	icns_image_t image;
-	GF_ICNSDecCtx *ctx = (GF_ICNSDecCtx *)gf_filter_get_udta(filter);
+	const u8 *data;
+	u8 *output;
+	u32 size;
+	IcnsPicture pic;
+	int res;
+	GF_IcnsDecCtx *ctx = (GF_IcnsDecCtx *)gf_filter_get_udta(filter);
 
+	if (ctx->done)
+		return GF_EOS;
 	pck = gf_filter_pid_get_packet(ctx->ipid);
 	if (!pck)
 	{
 		if (gf_filter_pid_is_eos(ctx->ipid))
 		{
-			gf_filter_pid_set_eos(ctx->opid);
+			ctx->done = GF_TRUE;
+			if (ctx->opid)
+				gf_filter_pid_set_eos(ctx->opid);
 			return GF_EOS;
 		}
 		return GF_OK;
 	}
-	data = (u8 *)gf_filter_pck_get_data(pck, &size);
+	data = gf_filter_pck_get_data(pck, &size);
 	if (!data)
 	{
 		gf_filter_pid_drop_packet(ctx->ipid);
-		return GF_IO_ERR;
+		return fails(filter, ctx, GF_IO_ERR);
 	}
-
-	if (icns_import_family_data(size, (icns_byte_t *)data, &family) != ICNS_STATUS_OK)
+	res = icns_read(data, size, &pic);
+	if (res == ICNS_OK && pic.kind != ICNS_PIXELS)
 	{
+		GF_Err e = hand_over(filter, ctx, pck, data, &pic);
+		GF_LOG(GF_LOG_INFO, GF_LOG_CODEC, ("[ICNSDec] The %s icon is a %s file\n", pic.type, pic.kind == ICNS_PNG ? "PNG" : "JPEG 2000"));
 		gf_filter_pid_drop_packet(ctx->ipid);
-		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[ICNSDec] Not a valid ICNS file\n"));
-		return GF_NON_COMPLIANT_BITSTREAM;
+		ctx->done = GF_TRUE;
+		gf_filter_pid_set_eos(ctx->opid);
+		return e ? e : GF_EOS;
 	}
 	gf_filter_pid_drop_packet(ctx->ipid);
 
-	memset(&image, 0, sizeof(image));
-	for (i = 0; i < sizeof(icns_preferred_types) / sizeof(icns_type_t); i++)
+	switch (res)
 	{
-		if (icns_get_image32_with_mask_from_family(family, icns_preferred_types[i], &image) == ICNS_STATUS_OK)
-		{
-			found = 1;
-			break;
-		}
-	}
-	free(family);
-
-	if (!found || !image.imageData || !image.imageWidth || !image.imageHeight)
-	{
-		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[ICNSDec] No 32-bit icon found in family\n"));
-		return GF_NOT_SUPPORTED;
+	case ICNS_OK:
+		break;
+	case ICNS_ERR_MEMORY:
+		return fails(filter, ctx, GF_OUT_OF_MEM);
+	case ICNS_ERR_EMPTY:
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[ICNSDec] No 32-bit icon in the file\n"));
+		return fails(filter, ctx, GF_NOT_SUPPORTED);
+	default:
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[ICNSDec] Truncated or malformed file\n"));
+		return fails(filter, ctx, GF_NON_COMPLIANT_BITSTREAM);
 	}
 
-	/* libicns always yields 8-bit RGBA; the alpha channel is dropped because an
-	 * RGBA pid has no adaptation path to writegen in this build (same
-	 * limitation as the rgba mode documented in test-player/libpng.js). */
-	out_size = image.imageWidth * image.imageHeight * 3;
-
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_WIDTH, &PROP_UINT(image.imageWidth));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_HEIGHT, &PROP_UINT(image.imageHeight));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STRIDE, &PROP_UINT(image.imageWidth * 3));
+	ctx->done = GF_TRUE;
+	ctx->opid = gf_filter_pid_new(filter);
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_VISUAL));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(GF_CODECID_RAW));
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(GF_PIXEL_RGB));
-
-	dst_pck = gf_filter_pck_new_alloc(ctx->opid, out_size, &output);
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_WIDTH, &PROP_UINT(pic.width));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_HEIGHT, &PROP_UINT(pic.height));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STRIDE, &PROP_UINT(pic.width * 3));
+	dst_pck = gf_filter_pck_new_alloc(ctx->opid, pic.width * pic.height * 3, &output);
 	if (!dst_pck)
 	{
-		icns_free_image(&image);
+		free(pic.rgb);
 		return GF_OUT_OF_MEM;
 	}
-	{
-		u32 nb_pixels = image.imageWidth * image.imageHeight, i;
-		for (i = 0; i < nb_pixels; i++)
-			memcpy(output + i * 3, image.imageData + i * 4, 3);
-	}
-	icns_free_image(&image);
+	memcpy(output, pic.rgb, (size_t)pic.width * pic.height * 3);
+	free(pic.rgb);
 
 	gf_filter_pck_set_cts(dst_pck, 0);
 	gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
@@ -176,21 +171,26 @@ static void icnsdec_finalize(GF_Filter *filter)
 {
 }
 
-static const GF_FilterCapability ICNSDecCaps[] =
+static const GF_FilterCapability IcnsDecCaps[] =
 	{
 		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "icns"),
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "image/icns|image/x-icns"),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_RAW),
+		{0},
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "icns"),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "image/icns|image/x-icns"),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
 };
 
-GF_FilterRegister ICNSDecoderRegister = {
+GF_FilterRegister IcnsDecoderRegister = {
 	.name = "icnsdec",
-	GF_FS_SET_DESCRIPTION("Apple icon (ICNS) decoder")
-		GF_FS_SET_HELP("This filter decodes the largest 32-bit icon of an Apple ICNS file using libicns.")
-			.private_size = sizeof(GF_ICNSDecCtx),
-	SETCAPS(ICNSDecCaps),
+	GF_FS_SET_DESCRIPTION("Apple icon (ICNS) reader")
+		GF_FS_SET_HELP("This filter takes the largest icon of an Apple ICNS file. The run-length coded ones are decoded here; a PNG or JPEG 2000 icon comes out as a file, for libpng or openjpeg.")
+			.private_size = sizeof(GF_IcnsDecCtx),
+	SETCAPS(IcnsDecCaps),
 	.configure_pid = icnsdec_configure_pid,
 	.process = icnsdec_process,
 	.process_event = icnsdec_process_event,
@@ -199,7 +199,7 @@ GF_FilterRegister ICNSDecoderRegister = {
 
 const GF_FilterRegister *EMSCRIPTEN_KEEPALIVE icnsdec_register(GF_FilterSession *session)
 {
-	return &ICNSDecoderRegister;
+	return &IcnsDecoderRegister;
 }
 
 #include "filter_register.h"

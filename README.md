@@ -1,5 +1,5 @@
 # libicns
-This filter decodes the largest 32-bit icon of an Apple ICNS file using libicns.
+This filter takes the largest icon of an Apple ICNS file. The run-length coded ones are decoded here; a PNG or JPEG 2000 icon comes out as a file, for libpng or openjpeg. Up to version 1.0 it was based on the libicns library, hence its name; it no longer contains it.
 
 ## Requirements
 
